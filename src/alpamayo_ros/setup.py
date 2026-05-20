@@ -27,6 +27,7 @@ setup(
     entry_points={
         "console_scripts": [
             "alpamayo_node = alpamayo_ros.alpamayo_node:main",
+            "gnss_odometry_bridge = alpamayo_ros.gnss_odometry_bridge:main",
         ],
     },
 )

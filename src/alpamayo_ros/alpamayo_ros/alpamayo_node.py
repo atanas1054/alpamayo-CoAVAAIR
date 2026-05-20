@@ -25,6 +25,7 @@ from autoware_planning_msgs.msg import LaneletRoute, Trajectory, TrajectoryPoint
 from builtin_interfaces.msg import Duration
 from geometry_msgs.msg import Point
 from nav_msgs.msg import Odometry
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from scipy.spatial.transform import Rotation
@@ -50,7 +51,7 @@ class AlpamayoRosNode(Node):
     def __init__(self) -> None:
         super().__init__("alpamayo_node")
 
-        self.model_name: str = "nvidia/Alpamayo-1.5-10B"
+        self.declare_parameter("model_name", "nvidia/Alpamayo-1.5-10B")
         self.declare_parameter("trajectory_topic", "/alpamayo/predicted_trajectory")
         self.declare_parameter("cot_topic", "/alpamayo/reasoning")
         self.declare_parameter("cot_with_stamped_topic", "/alpamayo/reasoning_stamped")
@@ -123,10 +124,12 @@ class AlpamayoRosNode(Node):
 
         self._frame_id = "base_link"
 
+        self.model_name = str(self.get_parameter("model_name").value)
+
         camera_topics = list(
             self.get_parameter("camera_topics").get_parameter_value().string_array_value
         )
-        if not camera_topics:
+        if not camera_topics or any(not topic for topic in camera_topics):
             raise ValueError("camera_topics parameter must list at least one image topic.")
         self._camera_topics = camera_topics
 
@@ -635,11 +638,12 @@ def main(args: Optional[List[str]] = None) -> None:
     node = AlpamayoRosNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":
