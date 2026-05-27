@@ -142,8 +142,11 @@ class AlpamayoRosNode(Node):
                 f"camera_topics length ({len(camera_topics)})."
             )
         self._camera_indices = torch.tensor(camera_indices, dtype=torch.int64)
+        # Stride-3 sampling (every 3rd frame ≈ 100 ms at 30 fps) requires
+        # stride*(num_frames-1)+1 = 10 frames in the buffer; keep 16 for headroom.
+        self._camera_frame_stride = 3
         self._camera_buffers: Dict[str, deque] = {
-            topic: deque(maxlen=self._num_frames * 3) for topic in self._camera_topics
+            topic: deque(maxlen=self._num_frames * 4) for topic in self._camera_topics
         }
 
         camera_qos = QoSProfile(
@@ -234,7 +237,10 @@ class AlpamayoRosNode(Node):
             )
         self._max_gen_len = int(self.get_parameter("max_generation_length").value)
 
-        self._processor = helper.get_processor(self._model.tokenizer)
+        self._processor = helper.get_processor(
+            self._model.tokenizer,
+            processor_name_or_path=self._model.config.vlm_name_or_path,
+        )
 
         # Set random seed once during initialization
         seed = 0
@@ -370,15 +376,22 @@ class AlpamayoRosNode(Node):
         self._odometry_buffer.append(msg)
 
     def _prepare_inference_payload(self) -> Optional[dict]:
-        if not all(len(buf) >= self._num_frames for buf in self._camera_buffers.values()):
+        # Need enough frames to pick num_frames at stride intervals.
+        # stride*(num_frames-1)+1 is the minimum buffer depth required.
+        stride = self._camera_frame_stride
+        min_buf = stride * (self._num_frames - 1) + 1
+        if not all(len(buf) >= min_buf for buf in self._camera_buffers.values()):
             return None
 
         # GPU-decode path: collect raw JPEG bytes, batch-decode on GPU,
         # resize to 560x1008 on GPU. Saves ~150 ms / frame vs CPU cv2 path.
+        # Take every `stride`-th frame so consecutive frames are ~100 ms apart,
+        # matching the training data temporal sampling (10 Hz frame spacing).
         import torchvision
         jpeg_buffers: list[torch.Tensor] = []
         for topic in self._camera_topics:
-            frames = list(self._camera_buffers[topic])[-self._num_frames :]
+            buf_list = list(self._camera_buffers[topic])
+            frames = buf_list[-min_buf::stride]  # picks indices -min_buf, ..., -stride, -1
             jpeg_buffers.extend([f for _, f in frames])
 
         decoded = [torchvision.io.decode_jpeg(buf, device="cuda") for buf in jpeg_buffers]
@@ -431,6 +444,12 @@ class AlpamayoRosNode(Node):
             "ego_history_xyz": ego_history_xyz,
             "ego_history_rot": ego_history_rot,
             "nav_text": self._nav_text,
+            # Stamp of the newest odometry sample used — this is the sim-time at
+            # which data was collected, not the time inference finishes.  Using it
+            # as the trajectory header stamp lets downstream consumers (and the
+            # visualizer's camera ring-buffer lookup) pair the prediction with the
+            # correct camera frame rather than the frame ~1-2 s later at publish time.
+            "data_stamp": odom_history[-1].header.stamp,
         }
 
     def _run_inference(self, payload: dict) -> dict:
@@ -498,7 +517,8 @@ class AlpamayoRosNode(Node):
         pred_rot_cpu = pred_rot.detach().cpu()
         trajectory = pred_xyz_cpu[0, 0, 0]
         rotation = pred_rot_cpu[0, 0, 0]
-        traj_msg = self._to_autoware_trajectory(trajectory, rotation)
+        traj_msg = self._to_autoware_trajectory(trajectory, rotation,
+                                                 data_stamp=payload.get("data_stamp"))
         self._trajectory_pub.publish(traj_msg)
 
         marker_array = self._trajectory_to_markers(trajectory)
@@ -528,13 +548,15 @@ class AlpamayoRosNode(Node):
         self,
         trajectory: torch.Tensor,
         rotations: torch.Tensor | None,
+        data_stamp=None,
     ) -> Trajectory:
         traj_np = trajectory.numpy()
         rot_np = rotations.numpy() if rotations is not None else None
-        now = self.get_clock().now().to_msg()
 
         traj_msg = Trajectory()
-        traj_msg.header.stamp = now
+        # Use the data-collection timestamp so the header reflects when the
+        # input was gathered, not when inference finished (~1-2 s later).
+        traj_msg.header.stamp = data_stamp if data_stamp is not None else self.get_clock().now().to_msg()
         traj_msg.header.frame_id = self._frame_id
 
         dt = 0.1

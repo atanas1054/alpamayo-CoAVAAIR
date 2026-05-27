@@ -1,5 +1,19 @@
+import os
+
 from launch import LaunchDescription
 from launch_ros.actions import Node
+
+
+def _alpamayo_runtime_env() -> dict[str, str]:
+    root = os.environ.get("ALPAMAYO_AUTOWARE_ROOT", "/home/atpo01/alpamayo-autoware")
+    python_paths = [
+        os.path.join(root, "src"),
+        os.path.join(root, "a1_5_venv", "lib", "python3.10", "site-packages"),
+    ]
+    existing_pythonpath = os.environ.get("PYTHONPATH")
+    if existing_pythonpath:
+        python_paths.append(existing_pythonpath)
+    return {"PYTHONPATH": ":".join(python_paths)}
 
 
 def generate_launch_description() -> LaunchDescription:
@@ -20,6 +34,7 @@ def generate_launch_description() -> LaunchDescription:
                 executable="alpamayo_node",
                 name="alpamayo_node",
                 output="screen",
+                additional_env=_alpamayo_runtime_env(),
                 parameters=[
                     {
                         "auto_run": True,

@@ -1,7 +1,21 @@
+import os
+
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+
+
+def _alpamayo_runtime_env() -> dict[str, str]:
+    root = os.environ.get("ALPAMAYO_AUTOWARE_ROOT", "/home/atpo01/alpamayo-autoware")
+    python_paths = [
+        os.path.join(root, "src"),
+        os.path.join(root, "a1_5_venv", "lib", "python3.10", "site-packages"),
+    ]
+    existing_pythonpath = os.environ.get("PYTHONPATH")
+    if existing_pythonpath:
+        python_paths.append(existing_pythonpath)
+    return {"PYTHONPATH": ":".join(python_paths)}
 
 
 def generate_launch_description() -> LaunchDescription:
@@ -13,10 +27,7 @@ def generate_launch_description() -> LaunchDescription:
     use_sim_time = LaunchConfiguration("use_sim_time", default="true")
 
     camera_topics = [
-        "/sensing/camera/camera0/image_rect_color/compressed",
-        "/sensing/camera/camera1/image_rect_color/compressed",
-        "/sensing/camera/camera6/image_rect_color/compressed",
-        "/sensing/camera/camera7/image_rect_color/compressed",
+        "/sensing/camera/camera0/image_rect_color/compressed",  # front camera (a0, yaw=0°)
     ]
 
     return LaunchDescription(
@@ -52,12 +63,13 @@ def generate_launch_description() -> LaunchDescription:
                 executable="alpamayo_node",
                 name="alpamayo_node",
                 output="screen",
+                additional_env=_alpamayo_runtime_env(),
                 parameters=[
                     {
                         "use_sim_time": use_sim_time,
                         "model_name": model_name,
                         "camera_topics": camera_topics,
-                        "camera_indices": [0, 1, 2, 6],
+                        "camera_indices": [1],
                         "odometry_topic": "/localization/kinematic_state",
                         "trajectory_topic": "/alpamayo/predicted_trajectory",
                         "cot_topic": "/alpamayo/reasoning",

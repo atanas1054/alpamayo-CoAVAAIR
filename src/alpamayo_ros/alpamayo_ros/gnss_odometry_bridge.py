@@ -44,6 +44,10 @@ class GnssOdometryBridge(Node):
         self._latest_heading: Optional[Imu] = None
         self._latest_velocity: Optional[TwistWithCovarianceStamped] = None
         self._last_xy: Optional[tuple[float, float]] = None
+        # Last reliable yaw derived from fix_velocity (ENU, x=East, y=North).
+        # Retained when speed is too low to trust direction.
+        self._last_vel_yaw_rad: Optional[float] = None
+        self._min_speed_for_heading_m_s: float = 0.5
 
         qos = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -92,6 +96,13 @@ class GnssOdometryBridge(Node):
 
     def _velocity_callback(self, msg: TwistWithCovarianceStamped) -> None:
         self._latest_velocity = msg
+        # fix_velocity is in ENU frame (x=East, y=North). Update cached yaw when
+        # speed is high enough that the direction vector is trustworthy.
+        vx = msg.twist.twist.linear.x
+        vy = msg.twist.twist.linear.y
+        speed = math.hypot(vx, vy)
+        if speed >= self._min_speed_for_heading_m_s:
+            self._last_vel_yaw_rad = math.atan2(vy, vx)
 
     def _to_local_xy(self, fix: NavSatFix) -> tuple[float, float, float]:
         assert self._origin_lat_rad is not None
@@ -120,8 +131,15 @@ class GnssOdometryBridge(Node):
         odom.pose.pose.position.y = y
         odom.pose.pose.position.z = z
 
-        if self._latest_heading is not None:
-            odom.pose.pose.orientation = self._latest_heading.orientation
+        # Use velocity-derived ENU yaw as the primary heading source.
+        # fix_velocity (x=East, y=North) gives atan2(vy, vx) = ENU yaw directly,
+        # matching the ENU positions from _to_local_xy. navheading.orientation is
+        # NOT used: the ublox driver outputs a NED-convention compass bearing
+        # with an additional antenna-mounting offset (~120° total error vs ENU).
+        if self._last_vel_yaw_rad is not None:
+            yaw = self._last_vel_yaw_rad
+            odom.pose.pose.orientation.z = math.sin(yaw * 0.5)
+            odom.pose.pose.orientation.w = math.cos(yaw * 0.5)
         elif self._last_xy is not None:
             dx = x - self._last_xy[0]
             dy = y - self._last_xy[1]
