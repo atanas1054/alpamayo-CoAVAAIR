@@ -25,6 +25,7 @@ def generate_launch_description() -> LaunchDescription:
         default="/home/atpo01/alpamayo-autoware/models/Alpamayo-1.5-10B",
     )
     use_sim_time = LaunchConfiguration("use_sim_time", default="true")
+    osm_route_path = LaunchConfiguration("osm_route_path", default="")
 
     camera_topics = [
         "/sensing/camera/camera0/image_rect_color/compressed",  # front camera (a0, yaw=0°)
@@ -41,6 +42,15 @@ def generate_launch_description() -> LaunchDescription:
                 "use_sim_time",
                 default_value="true",
                 description="Use /clock from rosbag replay.",
+            ),
+            DeclareLaunchArgument(
+                "osm_route_path",
+                default_value="",
+                description=(
+                    "Optional OpenStreetMap route JSON (from "
+                    "scripts/build_osm_route.py). When set, the node conditions "
+                    "the model on dynamic turn-by-turn navigation instructions."
+                ),
             ),
             Node(
                 package="alpamayo_ros",
@@ -75,6 +85,7 @@ def generate_launch_description() -> LaunchDescription:
                         "cot_topic": "/alpamayo/reasoning",
                         "cot_with_stamped_topic": "/alpamayo/reasoning_stamped",
                         "inference_period_sec": 1.0,
+                        "osm_route_path": osm_route_path,
                     }
                 ],
             ),

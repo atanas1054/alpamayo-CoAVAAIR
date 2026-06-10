@@ -34,6 +34,7 @@ from std_msgs.msg import ColorRGBA, String
 from visualization_msgs.msg import Marker, MarkerArray
 
 from alpamayo1_5 import helper
+from alpamayo1_5 import osm_nav
 from alpamayo1_5.models.alpamayo1_5 import Alpamayo1_5
 
 try:
@@ -69,6 +70,11 @@ class AlpamayoRosNode(Node):
 
         # Lanelet2 map file for navigation instruction generation
         self.declare_parameter("lanelet2_map_path", "")
+
+        # OpenStreetMap route file (from scripts/build_osm_route.py) for
+        # navigation instruction generation. When set, it takes precedence over
+        # the lanelet2 map path as the nav_text source — the bag has no HD map.
+        self.declare_parameter("osm_route_path", "")
 
         # 5-step Euler keeps trajectory ADE within ~1% of 10-step but cuts
         # ~94 ms / inference (3 saved step_fn calls); adaptive_flow caches
@@ -182,6 +188,13 @@ class AlpamayoRosNode(Node):
         if lanelet2_map_path:
             self._load_lanelet2_map(lanelet2_map_path)
 
+        # --- OpenStreetMap route for navigation instructions ---
+        # When provided, this is the nav_text source for bag replay (no HD map).
+        self._osm_follower: Optional[osm_nav.OsmRouteFollower] = None
+        osm_route_path = str(self.get_parameter("osm_route_path").value or "")
+        if osm_route_path:
+            self._load_osm_route(osm_route_path)
+
         route_topic = self.get_parameter("route_topic").value
         route_qos = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -248,6 +261,23 @@ class AlpamayoRosNode(Node):
         torch.cuda.manual_seed_all(seed)
 
         self.get_logger().info("Alpamayo model loaded and ready.")
+
+    # --- OpenStreetMap route loading ---
+
+    def _load_osm_route(self, route_path: str) -> None:
+        """Load an OSM route file (from scripts/build_osm_route.py)."""
+        try:
+            self._osm_follower = osm_nav.load_route_follower(route_path)
+        except Exception as exc:  # noqa: BLE001 - log and continue without nav
+            self.get_logger().warn(
+                f"Failed to load OSM route from {route_path}: {exc}. "
+                "Navigation instructions disabled."
+            )
+            return
+        n_man = len(self._osm_follower.route.maneuvers)
+        self.get_logger().info(
+            f"Loaded OSM route from {route_path} with {n_man} maneuvers."
+        )
 
     # --- Lanelet2 map loading ---
 
@@ -431,9 +461,14 @@ class AlpamayoRosNode(Node):
         ego_history_xyz = torch.from_numpy(history_xyz_local).unsqueeze(0).unsqueeze(0)
         ego_history_rot = torch.from_numpy(history_rot_local).unsqueeze(0).unsqueeze(0)
 
-        # Compute navigation text from current ego position (map frame)
+        # Compute navigation text from current ego position (map frame).
+        # The OSM route follower (bag replay) takes precedence over the
+        # lanelet2 map path when both are configured.
         ego_pos_map = positions_np[-1]
-        nav_text = self._compute_nav_text(ego_pos_map)
+        if self._osm_follower is not None:
+            nav_text = self._osm_follower.nav_text_for(ego_pos_map[:2])
+        else:
+            nav_text = self._compute_nav_text(ego_pos_map)
         if nav_text and nav_text != self._nav_text:
             self._nav_text = nav_text
             self.get_logger().info(f"Navigation instruction: {nav_text}")

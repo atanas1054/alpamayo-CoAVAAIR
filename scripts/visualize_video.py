@@ -10,6 +10,9 @@ Key properties vs visualize_trajectories.py:
     the scene even when inference latency is variable.
   - Pure cv2 rendering (no per-frame matplotlib) — ~10 ms/frame vs ~200 ms,
     enabling smooth 10-30 fps output.
+  - Navigation command banner: the active /alpamayo/nav_text instruction is
+    drawn as a turn-by-turn banner (directional arrow + text) over the camera
+    panel, so the model's navigation conditioning is visible per frame.
 
 Prerequisites:
     source scripts/setup_alpamayo_ros_env.bash
@@ -69,6 +72,7 @@ CAMERA_INDICES = [1]
 FRONT_CAM_IDX = 1
 TRAJ_TOPIC = "/alpamayo/predicted_trajectory"
 REASONING_TOPIC = "/alpamayo/reasoning"
+NAV_TOPIC = "/alpamayo/nav_text"
 
 # ── Camera projection constants (match visualize_trajectories.py) ─────────────
 HFOV_DEG = 60.0
@@ -104,6 +108,7 @@ class LiveState:
         self._traj_stamp: float = 0.0   # data-collection sim-time for current traj
         self._matched_cam: Optional[np.ndarray] = None
         self._reasoning: str = ""
+        self._nav_text: str = ""
 
     def update_image(self, img_rgb: np.ndarray, ros_stamp_sec: float) -> None:
         with self._lock:
@@ -124,8 +129,12 @@ class LiveState:
         with self._lock:
             self._reasoning = text
 
-    def snapshot(self) -> Optional[Tuple[np.ndarray, np.ndarray, str]]:
-        """Return (camera_rgb, trajectory_xyz, reasoning) or None if not ready.
+    def update_nav(self, text: str) -> None:
+        with self._lock:
+            self._nav_text = text
+
+    def snapshot(self) -> Optional[Tuple[np.ndarray, np.ndarray, str, str]]:
+        """Return (camera_rgb, trajectory_xyz, reasoning, nav_text) or None.
 
         trajectory_xyz has already had the stale leading waypoints removed:
         waypoints that correspond to sim-times before the latest camera frame
@@ -142,7 +151,8 @@ class LiveState:
             # Each waypoint covers dt=0.1 s; skip the ones already in the past.
             skip = min(int(elapsed_sim / 0.1), len(self._trajectory) - 1)
             future_traj = self._trajectory[skip:]
-            return self._matched_cam.copy(), future_traj.copy(), self._reasoning
+            return (self._matched_cam.copy(), future_traj.copy(),
+                    self._reasoning, self._nav_text)
 
 
 # ── ROS subscriber node ───────────────────────────────────────────────────────
@@ -159,6 +169,7 @@ class VizSubscriber(Node):
             self.create_subscription(CompressedImage, topic, self._on_image, qos)
         self.create_subscription(Trajectory, TRAJ_TOPIC, self._on_traj, qos)
         self.create_subscription(String, REASONING_TOPIC, self._on_text, qos)
+        self.create_subscription(String, NAV_TOPIC, self._on_nav, qos)
         self.get_logger().info("Alpamayo video recorder subscribed.")
 
     def _on_image(self, msg: CompressedImage) -> None:
@@ -182,6 +193,9 @@ class VizSubscriber(Node):
 
     def _on_text(self, msg: String) -> None:
         self._state.update_reasoning(msg.data)
+
+    def _on_nav(self, msg: String) -> None:
+        self._state.update_nav(msg.data)
 
 
 # ── Trajectory overlay on camera image ────────────────────────────────────────
@@ -288,11 +302,89 @@ def _render_text(reasoning: str, H: int, W: int) -> np.ndarray:
     return panel
 
 
+# ── Navigation command banner (pure cv2) ────────────────────────────────────
+def _nav_direction(nav_text: str) -> str:
+    """Classify the maneuver for the arrow icon."""
+    t = nav_text.lower()
+    if "roundabout" in t:
+        return "roundabout"
+    if "u-turn" in t or "uturn" in t:
+        return "uturn"
+    # Match the maneuver verb, not a street name that happens to contain
+    # "left"/"right": the instruction always starts with "Turn left/right".
+    if t.startswith("turn left") or " left " in f" {t} ":
+        return "left"
+    if t.startswith("turn right") or " right " in f" {t} ":
+        return "right"
+    return "straight"
+
+
+def _draw_nav_arrow(img: np.ndarray, cx: int, cy: int, r: int, direction: str,
+                    color: Tuple[int, int, int]) -> None:
+    """Draw a simple maneuver arrow centred at (cx, cy)."""
+    if direction == "roundabout":
+        cv2.circle(img, (cx, cy), r, color, 2, cv2.LINE_AA)
+        cv2.arrowedLine(img, (cx, cy + r), (cx + r, cy - r), color, 2,
+                        cv2.LINE_AA, tipLength=0.4)
+        return
+    if direction == "left":
+        tail, tip = (cx + r, cy), (cx - r, cy)
+    elif direction == "right":
+        tail, tip = (cx - r, cy), (cx + r, cy)
+    elif direction == "uturn":
+        cv2.line(img, (cx - r // 2, cy + r), (cx - r // 2, cy - r // 2), color, 2, cv2.LINE_AA)
+        cv2.ellipse(img, (cx, cy - r // 2), (r // 2, r // 2), 0, 180, 360, color, 2, cv2.LINE_AA)
+        cv2.arrowedLine(img, (cx + r // 2, cy - r // 2), (cx + r // 2, cy + r),
+                        color, 2, cv2.LINE_AA, tipLength=0.4)
+        return
+    else:  # straight
+        tail, tip = (cx, cy + r), (cx, cy - r)
+    cv2.arrowedLine(img, tail, tip, color, 3, cv2.LINE_AA, tipLength=0.4)
+
+
+def _draw_nav_banner(frame: np.ndarray, nav_text: str, cam_w: int) -> None:
+    """Overlay a navigation banner across the top of the camera panel."""
+    if not nav_text:
+        return
+    # Green for turns, blue-grey for "Continue straight".
+    is_straight = _nav_direction(nav_text) == "straight"
+    bg = (40, 110, 40) if not is_straight else (70, 60, 45)
+
+    pad = 8
+    icon_box = 56
+    x0, y0 = pad, 30
+    text_x = x0 + icon_box + 10
+    max_chars = max(12, (cam_w - text_x - pad) // 11)
+    lines = textwrap.wrap(nav_text, width=max_chars)[:2] or [nav_text]
+    banner_h = max(icon_box + 2 * pad, 18 * len(lines) + 2 * pad)
+    x1 = cam_w - pad
+    y1 = y0 + banner_h
+
+    # Semi-transparent rounded-ish banner.
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (x0, y0), (x1, y1), bg, -1)
+    cv2.addWeighted(overlay, 0.72, frame, 0.28, 0, frame)
+    cv2.rectangle(frame, (x0, y0), (x1, y1), (230, 230, 230), 1, cv2.LINE_AA)
+
+    # Arrow icon.
+    icx, icy = x0 + pad + icon_box // 2, y0 + banner_h // 2
+    _draw_nav_arrow(frame, icx, icy, icon_box // 2 - 4, _nav_direction(nav_text),
+                    (245, 245, 245))
+
+    # Command text (vertically centred).
+    ty = y0 + (banner_h - 16 * (len(lines) - 1)) // 2 + 4
+    for line in lines:
+        cv2.putText(frame, line, (text_x, ty), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6, (255, 255, 255), 2, cv2.LINE_AA)
+        ty += 22
+
+
 # ── Full frame assembly ────────────────────────────────────────────────────────
 def render_frame(
     camera_rgb: Optional[np.ndarray],
     traj: Optional[np.ndarray],
     reasoning: str,
+    nav_text: str,
     elapsed_sec: float,
     width: int,
     height: int,
@@ -331,6 +423,9 @@ def render_frame(
                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2, cv2.LINE_AA)
     cv2.putText(frame, label, (8, 22),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, (20, 20, 20), 1, cv2.LINE_AA)
+
+    # ── Navigation command banner over the camera panel ──────────────────────
+    _draw_nav_banner(frame, nav_text, cam_w)
 
     return frame
 
@@ -391,11 +486,11 @@ def main() -> None:
 
             snap = state.snapshot()
             if snap is None:
-                cam_rgb, traj, reasoning = None, None, "(waiting...)"
+                cam_rgb, traj, reasoning, nav_text = None, None, "(waiting...)", ""
             else:
-                cam_rgb, traj, reasoning = snap
+                cam_rgb, traj, reasoning, nav_text = snap
 
-            frame = render_frame(cam_rgb, traj, reasoning, elapsed,
+            frame = render_frame(cam_rgb, traj, reasoning, nav_text, elapsed,
                                   args.width, args.height)
             writer.write(frame)
             frame_idx += 1
