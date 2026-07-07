@@ -87,6 +87,16 @@ class AlpamayoRosNode(Node):
         self.declare_parameter("top_p", 0.98)
         self.declare_parameter("temperature", 0.6)
         self.declare_parameter("max_generation_length", 64)
+        # Classifier-free guidance on the nav path: without it, route text only
+        # reaches the trajectory expert through weak prompt attention and gets
+        # ignored (see docs/PREDICTION_QUALITY_ANALYSIS.md, Finding 1). Only
+        # applies when nav_text is present (cfg_nav rollout branch).
+        self.declare_parameter("use_nav_cfg", True)
+        self.declare_parameter("nav_cfg_guidance_weight", 1.5)
+        # Diffusion noise temperature (distinct from VLM decode temperature
+        # above). NVIDIA's nav reference uses 0.6 for tighter, less noisy
+        # samples; 1.0 (unset) is the diffusion default.
+        self.declare_parameter("diffusion_temperature", 0.6)
         # Optional TRT FP16 expert engine. Empty string → use the native
         # PyTorch denoiser step. Set to an ONNX file produced by
         # ``scripts/build_trt_expert_engine.py`` to swap in a TrtExpertEngine
@@ -249,6 +259,17 @@ class AlpamayoRosNode(Node):
                 f"Generation: NUCLEUS (top_p={self._top_p}, temperature={self._temperature})"
             )
         self._max_gen_len = int(self.get_parameter("max_generation_length").value)
+
+        self._use_nav_cfg = bool(self.get_parameter("use_nav_cfg").value)
+        self._nav_cfg_guidance_weight = float(self.get_parameter("nav_cfg_guidance_weight").value)
+        self._diffusion_temperature = float(self.get_parameter("diffusion_temperature").value)
+        if self._use_nav_cfg:
+            self.get_logger().info(
+                "Nav CFG: ON (guidance_weight="
+                f"{self._nav_cfg_guidance_weight}, diffusion_temperature={self._diffusion_temperature})"
+            )
+        else:
+            self.get_logger().info("Nav CFG: OFF (route text conditions via prompt attention only)")
 
         self._processor = helper.get_processor(
             self._model.tokenizer,
@@ -534,10 +555,22 @@ class AlpamayoRosNode(Node):
 
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
             if payload.get("nav_text"):
+                nav_generation_kwargs = dict(generation_kwargs)
+                if self._use_nav_cfg:
+                    # Without this, sample_trajectories_from_data_with_vlm_rollout_cfg_nav
+                    # still builds the unguided (nav-stripped) KV cache but never blends
+                    # it in — the whole extra forward pass is computed and discarded, and
+                    # the route text conditions the trajectory only through weak prompt
+                    # attention. See docs/PREDICTION_QUALITY_ANALYSIS.md, Finding 1.
+                    nav_generation_kwargs["diffusion_kwargs"] = {
+                        "use_classifier_free_guidance": True,
+                        "inference_guidance_weight": self._nav_cfg_guidance_weight,
+                        "temperature": self._diffusion_temperature,
+                    }
                 pred_xyz, pred_rot, extra = (
                     self._model.sample_trajectories_from_data_with_vlm_rollout_cfg_nav(
                         data=model_inputs,
-                        **generation_kwargs,
+                        **nav_generation_kwargs,
                     )
                 )
             else:

@@ -26,6 +26,9 @@ def generate_launch_description() -> LaunchDescription:
     )
     use_sim_time = LaunchConfiguration("use_sim_time", default="true")
     osm_route_path = LaunchConfiguration("osm_route_path", default="")
+    num_diffusion_steps = LaunchConfiguration("num_diffusion_steps", default="5")
+    use_greedy_decode = LaunchConfiguration("use_greedy_decode", default="true")
+    max_generation_length = LaunchConfiguration("max_generation_length", default="64")
 
     camera_topics = [
         "/sensing/camera/camera0/image_rect_color/compressed",  # front camera (a0, yaw=0°)
@@ -50,6 +53,32 @@ def generate_launch_description() -> LaunchDescription:
                     "Optional OpenStreetMap route JSON (from "
                     "scripts/build_osm_route.py). When set, the node conditions "
                     "the model on dynamic turn-by-turn navigation instructions."
+                ),
+            ),
+            DeclareLaunchArgument(
+                "num_diffusion_steps",
+                default_value="5",
+                description=(
+                    "Euler diffusion steps. Node default (5) is a latency preset; "
+                    "the model's native/reference value is 10."
+                ),
+            ),
+            DeclareLaunchArgument(
+                "use_greedy_decode",
+                default_value="true",
+                description=(
+                    "VLM decode strategy. Node default (true) is deterministic "
+                    "greedy; NVIDIA's reference profile uses nucleus sampling "
+                    "(false -> top_p=0.98, temperature=0.6)."
+                ),
+            ),
+            DeclareLaunchArgument(
+                "max_generation_length",
+                default_value="64",
+                description=(
+                    "Max VLM generation tokens. Node default (64) can truncate "
+                    "the CoT before <traj_future_start>; NVIDIA's reference "
+                    "value is 256."
                 ),
             ),
             Node(
@@ -86,6 +115,9 @@ def generate_launch_description() -> LaunchDescription:
                         "cot_with_stamped_topic": "/alpamayo/reasoning_stamped",
                         "inference_period_sec": 1.0,
                         "osm_route_path": osm_route_path,
+                        "num_diffusion_steps": num_diffusion_steps,
+                        "use_greedy_decode": use_greedy_decode,
+                        "max_generation_length": max_generation_length,
                     }
                 ],
             ),
